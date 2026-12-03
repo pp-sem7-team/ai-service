@@ -1,10 +1,13 @@
 import os
 import sys
 import io
+from typing import List
+
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 from app.config import MODEL_NAME
+from app.schemas import BranchChange, StructuredChange
 from app.services.llm import analyze_git_diff, generate_commit_message, generate_pull_request
 
 # Принудительная кодировка UTF-8 для корректного вывода кириллицы в консоли Windows
@@ -24,10 +27,11 @@ class DiffRequest(BaseModel):
     raw_diff: str
 
 class CommitRequest(BaseModel):
-    changes_summary: str
+    structured_changes: List[StructuredChange]
 
 class PullRequestRequest(BaseModel):
-    branch_context: str
+    branch_name: str
+    changes: List[BranchChange]
 
 @app.get("/health")
 def health_check():
@@ -38,7 +42,7 @@ def endpoint_analyze_diff(payload: DiffRequest):
     """Анализ сырого Git diff и возврат структурированных изменений"""
     try:
         result = analyze_git_diff(payload.raw_diff)
-        return {"status": "success", "data": result.model_dump()}
+        return {"status": "success", "data": [c.model_dump(mode="json") for c in result]}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Ошибка обработки diff: {str(e)}")
 
@@ -46,8 +50,8 @@ def endpoint_analyze_diff(payload: DiffRequest):
 def endpoint_generate_commit(payload: CommitRequest):
     """Генерация Conventional Commit сообщения на основе изменений"""
     try:
-        result = generate_commit_message(payload.changes_summary)
-        return {"status": "success", "data": result.model_dump()}
+        result = generate_commit_message(payload.structured_changes)
+        return {"status": "success", "data": result.model_dump(mode="json")}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Ошибка генерации коммита: {str(e)}")
 
@@ -55,7 +59,7 @@ def endpoint_generate_commit(payload: CommitRequest):
 def endpoint_generate_pr(payload: PullRequestRequest):
     """Генерация заголовка и описания Pull Request"""
     try:
-        result = generate_pull_request(payload.branch_context)
-        return {"status": "success", "data": result.model_dump()}
+        result = generate_pull_request(payload.branch_name, payload.changes)
+        return {"status": "success", "data": result.model_dump(mode="json")}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Ошибка генерации PR: {str(e)}")

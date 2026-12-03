@@ -1,0 +1,29 @@
+{
+  "branch_name": "feature/auth-token-rotation",
+  "changes": [
+    {
+      "sequence_number": 1,
+      "commit": {"type": "feat", "scope": "db", "message": "run migrations on connect"},
+      "structured_changes": [
+        {"action": "changed", "text": "В функцию ConnectDB добавлен вызов runMigrations для инициализации схемы базы данных при подключении", "entity_type": "function", "entity_name": "ConnectDB", "file": "internal/database/postgres.go"},
+        {"action": "added", "text": "Добавлена функция runMigrations для выполнения SQL-скриптов миграции", "entity_type": "function", "entity_name": "runMigrations", "file": "internal/database/postgres.go"}
+      ]
+    },
+    {
+      "sequence_number": 2,
+      "commit": {"type": "feat", "scope": "auth", "message": "add access and refresh tokens"},
+      "structured_changes": [
+        {"action": "changed", "text": "В методе Login теперь создаются отдельные Access и Refresh токены", "entity_type": "method", "entity_name": "Login", "file": "internal/service/auth_service.go"},
+        {"action": "added", "text": "Добавлен метод RefreshToken для обновления пары токенов по refresh-токену", "entity_type": "method", "entity_name": "RefreshToken", "file": "internal/service/auth_service.go"}
+      ]
+    },
+    {
+      "sequence_number": 3,
+      "commit": null,
+      "structured_changes": [
+        {"action": "changed", "text": "В методе Login добавлено сохранение сессии в Redis", "entity_type": "method", "entity_name": "Login", "file": "internal/service/auth_service.go"},
+        {"action": "changed", "text": "В SetupRouter добавлены маршруты обновления токена и выхода из системы", "entity_type": "endpoint", "entity_name": "SetupRouter", "file": "internal/api/router.go"}
+      ]
+    }
+  ]
+}

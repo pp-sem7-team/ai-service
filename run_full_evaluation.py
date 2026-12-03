@@ -1,170 +1,164 @@
+"""Прогон всего пайплайна (diff -> structured_changes -> commit -> PR) на реальных диффах.
+
+Использует те же функции и промпты, что и сервис (app.services.llm), поэтому результат
+отражает фактический формат ответов. Кладёт:
+  - evaluation_report.txt   — читаемый отчёт;
+  - evaluation_results.json — машинный вывод, из него берутся примеры для AI_OUTPUT.md.
+
+Диффы берутся из tests/fixtures/diffs/*.diff (папка в .gitignore) или из diffs/*.diff.
+Многоэтапные ветки для задачи 3 — из tests/fixtures/branches/*.json
+({"branch_name": ..., "changes": [{sequence_number, structured_changes, commit|null}]}).
+Расход токенов по каждому запросу печатается логгером ai_service.llm.
+"""
 import glob
 import json
+import logging
 import os
 import time
-from dotenv import load_dotenv
-from openai import OpenAI
 
-from app.schemas import AnalysisResponse, CommitResponse, PullRequestResponse
+from app.schemas import BranchChange, CommitInfo
+from app.services.llm import analyze_git_diff, generate_commit_message, generate_pull_request
+from app.validation import commit_header
 
-load_dotenv()
+REPORT_FILE = "evaluation_report.txt"
+RESULTS_FILE = "evaluation_results.json"
+# Пауза между запросами. Повторы по 429 теперь делает сам сервис (с учётом retry-after),
+# но на бесплатном тарифе Groq (OTPM 1000) лучше не подряд: EVAL_PAUSE_SECONDS=10 и больше.
+PAUSE_SECONDS = float(os.environ.get("EVAL_PAUSE_SECONDS", "10"))
 
-# Инициализация клиента Groq
-groq_client = OpenAI(
-    base_url="https://api.groq.com/openai/v1",
-    api_key=os.environ.get("GROQ_API_KEY", "")
-)
 
-MODEL_NAME = "qwen/qwen3.8-27b"
-OUTPUT_FILE = "evaluation_report.txt"
 
-# Системные промпты для трех этапов
-DIFF_SYSTEM_PROMPT = (
-    "Ты — эксперт AI-инженер. Проанализируй raw_diff и разбей его на логические изменения.\n"
-    "ТРЕБОВАНИЯ:\n"
-    "1. Ответ строго в формате JSON с корневым ключом 'changes' (массив).\n"
-    "2. Поле 'action': 'added', 'changed', 'removed'.\n"
-    "3. Поле 'text' — НА РУССКОМ ЯЗЫКЕ.\n"
-    "4. Никакого лишнего текста, только чистый JSON."
-)
+class _ReportHandler(logging.Handler):
+    """Складывает записи логгера ai_service.llm (расход токенов) в общий отчёт."""
 
-COMMIT_SYSTEM_PROMPT = (
-    "Ты — профессиональный разработчик. На основе изменений сформируй Conventional Commit.\n"
-    "ТРЕБОВАНИЯ:\n"
-    "1. 'type': feat, fix, refactor, perf, docs, test, style, chore.\n"
-    "2. 'scope': модуль (на английском).\n"
-    "3. 'message': описание в imperative mood (на английском, без type/scope).\n"
-    "4. Ответ строго в формате JSON."
-)
+    def __init__(self, log):
+        super().__init__(level=logging.INFO)
+        self._log = log
 
-PR_SYSTEM_PROMPT = (
-    "Ты — тимлид. На основе контекста изменений ветки сгенерируй PR.\n"
-    "ТРЕБОВАНИЯ:\n"
-    "1. 'title': заголовок на английском в imperative mood.\n"
-    "2. 'description': описание НА РУССКОМ ЯЗЫКЕ (суть + детали по компонентам).\n"
-    "3. Ответ строго в формате JSON."
-)
+    def emit(self, record):
+        self._log(f"      {record.getMessage()}")
+
+
+def find_diffs() -> list:
+    for pattern in ("tests/fixtures/diffs/*.diff", "diffs/*.diff"):
+        files = sorted(glob.glob(pattern))
+        if files:
+            return files
+    return []
+
+
+def evaluate_branches(log) -> list:
+    """Задача 3 на многоэтапных ветках: порядок этапов, слияние повторов, коммит = null."""
+    out = []
+    for path in sorted(glob.glob("tests/fixtures/branches/*.json")):
+        name = os.path.basename(path)
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        log(f"\n[branch] {name}")
+        entry = {"file": name, "pull_request": None, "error": None}
+        try:
+            stages = [BranchChange(**c) for c in data["changes"]]
+            t = time.time()
+            pr = generate_pull_request(data["branch_name"], stages)
+            entry["pull_request"] = pr.model_dump(mode="json")
+            log(f"  pull_request OK ({time.time() - t:.1f}s): {pr.title}")
+            log(pr.description)
+        except Exception as e:
+            entry["error"] = str(e)
+            log(f"  pull_request FAILED: {e}")
+        out.append(entry)
+        time.sleep(PAUSE_SECONDS)
+    return out
+
 
 def evaluate_all_diffs():
-    diff_files = glob.glob("diffs/*.diff")
+    diff_files = find_diffs()
     if not diff_files:
-        print("❌ Ошибка: В папке diffs/ не найдены файлы для тестирования!")
+        print("Ошибка: не найдены файлы *.diff в tests/fixtures/diffs/ или diffs/")
         return
 
-    # Буфер для накопления отчета
-    report_lines = []
+    report, results = [], []
 
     def log(text: str = ""):
-        """Печатает текст в консоль и сохраняет его в общий список для файла."""
         print(text)
-        report_lines.append(text)
+        report.append(text)
 
-    log(f"📊 Найдено файлов для комплексного анализа: {len(diff_files)}")
+    llm_logger = logging.getLogger("ai_service.llm")
+    llm_logger.setLevel(logging.INFO)
+    llm_logger.propagate = False
+    llm_logger.addHandler(_ReportHandler(log))
+
+    log(f"Найдено файлов: {len(diff_files)}")
     log("=" * 60)
 
-    for idx, file_path in enumerate(diff_files, 1):
-        filename = os.path.basename(file_path)
-        is_broken = "broken" in filename
-        
-        log(f"\n🔹 ФАЙЛ [{idx}/{len(diff_files)}]: {filename} {'(Chaos / Stress Test)' if is_broken else ''}")
-        log("-" * 60)
-
-        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+    for idx, path in enumerate(diff_files, 1):
+        name = os.path.basename(path)
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
             raw_diff = f.read()
 
-        # --- Шаг 1: Анализ Diff (analyze-diff) ---
-        log("⏳ Шаг 1: Выполнение analyze-diff...")
-        changes_summary_text = ""
-        branch_context_text = ""
-        
+        log(f"\n[{idx}/{len(diff_files)}] {name}  ({len(raw_diff.encode('utf-8'))} байт)")
+        log("-" * 60)
+        entry = {"file": name, "analysis": None, "commit": None, "pull_request": None, "errors": {}}
+
+        # 1. Анализ diff
+        changes = None
         try:
-            start_time = time.time()
-            resp_diff = groq_client.chat.completions.create(
-                model=MODEL_NAME,
-                messages=[
-                    {"role": "system", "content": DIFF_SYSTEM_PROMPT},
-                    {"role": "user", "content": f"raw_diff:\n{raw_diff}"}
-                ],
-                temperature=0.1,
-                max_tokens=400,
-                response_format={"type": "json_object"}
-            )
-            diff_latency = round(time.time() - start_time, 2)
-            parsed_diff = AnalysisResponse.model_validate_json(resp_diff.choices[0].message.content)
-            
-            log(f"   ✅ Успешно ({diff_latency}s). Найдено изменений: {len(parsed_diff.changes)}")
-            for change in parsed_diff.changes:
-                log(f"      - [{change.action}] {change.file}: {change.text}")
-            
-            # Подготовка сводки для следующих шагов
-            changes_summary_text = "\n".join([f"- [{c.action}] в {c.file}: {c.text}" for c in parsed_diff.changes])
-            branch_context_text = f"Файл: {filename}\nИзменения:\n" + changes_summary_text
-
+            t = time.time()
+            changes = analyze_git_diff(raw_diff)
+            entry["analysis"] = [c.model_dump(mode="json") for c in changes]
+            log(f"  analysis OK ({time.time() - t:.1f}s): {len(changes)} пунктов")
+            for c in changes:
+                log(f"    - [{c.action.value}] {c.entity_type.value} {c.entity_name} ({c.file}): {c.text}")
         except Exception as e:
-            log(f"   ❌ Ошибка на этапе анализа diff: {e}")
-            log("=" * 60)
-            time.sleep(3)
-            continue
+            entry["errors"]["analysis"] = str(e)
+            log(f"  analysis FAILED: {e}")
+        time.sleep(PAUSE_SECONDS)
 
-        time.sleep(3) # Пауза для избежания лимитов Rate Limit (429)
+        # 2. Коммит (только если анализ успешен — как в контракте)
+        commit = None
+        if changes:
+            try:
+                t = time.time()
+                commit = generate_commit_message(changes)
+                entry["commit"] = commit.model_dump(mode="json")
+                header = commit_header(commit.type.value, commit.scope, commit.message)
+                log(f"  commit OK ({time.time() - t:.1f}s): {header}  [{len(header)} симв.]")
+            except Exception as e:
+                entry["errors"]["commit"] = str(e)
+                log(f"  commit FAILED: {e}")
+            time.sleep(PAUSE_SECONDS)
 
-        # --- Шаг 2: Генерация Коммита (generate-commit) ---
-        log("⏳ Шаг 2: Выполнение generate-commit...")
-        try:
-            start_time = time.time()
-            resp_commit = groq_client.chat.completions.create(
-                model=MODEL_NAME,
-                messages=[
-                    {"role": "system", "content": COMMIT_SYSTEM_PROMPT},
-                    {"role": "user", "content": f"Changes summary:\n{changes_summary_text}"}
-                ],
-                temperature=0.2,
-                max_tokens=300,
-                response_format={"type": "json_object"}
-            )
-            commit_latency = round(time.time() - start_time, 2)
-            parsed_commit = CommitResponse.model_validate_json(resp_commit.choices[0].message.content)
-            
-            log(f"   ✅ Успешно ({commit_latency}s)")
-            log(f"      Commit: {parsed_commit.type}({parsed_commit.scope}): {parsed_commit.message}")
+            # 3. PR из одного этапа (для многоэтапной ветки добавьте файлы в один прогон)
+            try:
+                t = time.time()
+                stage = BranchChange(
+                    sequence_number=1,
+                    structured_changes=changes,
+                    commit=CommitInfo(**commit.model_dump()) if commit else None,
+                )
+                pr = generate_pull_request(f"feature/{os.path.splitext(name)[0]}", [stage])
+                entry["pull_request"] = pr.model_dump(mode="json")
+                log(f"  pull_request OK ({time.time() - t:.1f}s): {pr.title}")
+                log(pr.description)
+            except Exception as e:
+                entry["errors"]["pull_request"] = str(e)
+                log(f"  pull_request FAILED: {e}")
+            time.sleep(PAUSE_SECONDS)
 
-        except Exception as e:
-            log(f"   ❌ Ошибка генерации коммита: {e}")
-
-        time.sleep(3) # Пауза для избежания лимитов Rate Limit (429)
-
-        # --- Шаг 3: Генерация Pull Request (generate-pr) ---
-        log("⏳ Шаг 3: Выполнение generate-pr...")
-        try:
-            start_time = time.time()
-            resp_pr = groq_client.chat.completions.create(
-                model=MODEL_NAME,
-                messages=[
-                    {"role": "system", "content": PR_SYSTEM_PROMPT},
-                    {"role": "user", "content": f"Branch context:\n{branch_context_text}"}
-                ],
-                temperature=0.2,
-                max_tokens=500,
-                response_format={"type": "json_object"}
-            )
-            pr_latency = round(time.time() - start_time, 2)
-            parsed_pr = PullRequestResponse.model_validate_json(resp_pr.choices[0].message.content)
-            
-            log(f"   ✅ Успешно ({pr_latency}s)")
-            log(f"      PR Title: {parsed_pr.title}")
-            log(f"      PR Description:\n{parsed_pr.description}")
-
-        except Exception as e:
-            log(f"   ❌ Ошибка генерации PR: {e}")
-
+        results.append(entry)
         log("=" * 60)
-        time.sleep(3)
 
-    # Запись всего текстового отчета в отдельный файл
-    with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
-        f.write("\n".join(report_lines))
+    ok = sum(1 for r in results if not r["errors"])
+    log(f"\nИтого по диффам: без ошибок {ok} из {len(results)}")
 
-    print(f"\n✨ Результаты комплексного анализа успешно сохранены в файл: {OUTPUT_FILE}")
+    branch_results = evaluate_branches(log)
+
+    with open(REPORT_FILE, "w", encoding="utf-8") as f:
+        f.write("\n".join(report))
+    with open(RESULTS_FILE, "w", encoding="utf-8") as f:
+        json.dump({"diffs": results, "branches": branch_results}, f, ensure_ascii=False, indent=2)
+    print(f"\nСохранено: {REPORT_FILE}, {RESULTS_FILE}")
+
 
 if __name__ == "__main__":
     evaluate_all_diffs()
