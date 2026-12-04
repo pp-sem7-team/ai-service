@@ -309,7 +309,12 @@ def _call_llm(
             usage.prompt_tokens,
             usage.completion_tokens,
         )
+
+    if not response.choices:
+        # Провайдер вернул 200, но без вариантов ответа: считаем ответ невалидным.
+        raise ValueError("model returned no choices")
     choice = response.choices[0]
+
     if choice.finish_reason == "length":
         # Ответ обрезан по max_tokens: повтор даст то же самое.
         raise GenerationError(
